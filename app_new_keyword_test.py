@@ -300,31 +300,93 @@ class SimpleHistoricalAnalyzer:
         except Exception as e:
             st.warning(f"⚠️ Could not generate trend chart for {platform}: {e}")
     
-    def load_platform_data(self, platform: str, keyword: str) -> Dict[str, Any]:
-        """加载平台数据"""
-        file_path = os.path.join(self.cache_dir, platform, f"{keyword}.json")
-        if not os.path.exists(file_path):
+    def load_platform_data(self, platform: str, keyword: str, use_cache: bool = False) -> Dict[str, Any]:
+        """加载平台数据 - 默认不使用缓存，每次都获取最新数据"""
+        if use_cache:
+            # 只有在明确要求时才使用缓存
+            file_path = os.path.join(self.cache_dir, platform, f"{keyword}.json")
+            if not os.path.exists(file_path):
+                return {"status": "no_data", "posts": []}
+            
+            try:
+                with open(file_path, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                return data
+            except Exception as e:
+                st.error(f"Error loading {file_path}: {e}")
+                return {"status": "error", "posts": []}
+        else:
+            # 不使用缓存，返回空数据，强制重新收集
             return {"status": "no_data", "posts": []}
-        
-        try:
-            with open(file_path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-            return data
-        except Exception as e:
-            st.error(f"Error loading {file_path}: {e}")
-            return {"status": "error", "posts": []}
     
-    def calculate_platform_metrics(self, platform: str, keyword: str) -> Dict[str, Any]:
-        """计算单个平台的指标"""
-        # 优先使用缓存数据
-        data = self.load_platform_data(platform, keyword)
+    def calculate_platform_metrics(self, platform: str, keyword: str, use_cache: bool = False) -> Dict[str, Any]:
+        """计算单个平台的指标 - 默认不使用缓存，每次都重新收集数据"""
+        # 不使用缓存，每次都重新收集数据
+        collectors = self._get_collectors()
         
-        # 如果缓存数据存在且包含metrics，直接返回
-        if data.get("metrics"):
-            return data["metrics"]
+        if not collectors or platform not in collectors:
+            return {
+                "platform": platform,
+                "keyword": keyword,
+                "total_posts": 0,
+                "total_interactions": 0,
+                "unique_authors": 0,
+                "top_contributors": [],
+                "top_posts": [],
+                "monthly_mentions": {}
+            }
         
-        # 如果缓存数据存在但没有metrics，从posts计算
-        posts = data.get("posts", [])
+        # 实时收集数据
+        posts = []
+        try:
+            collector = collectors[platform]
+            
+            if platform == "hackernews":
+                # Hacker News使用parquet数据
+                with st.spinner(f"Fetching latest {platform} data for '{keyword}'..."):
+                    metrics = collector.calculate_metrics(keyword, exact_match=True)
+                    if metrics and metrics.get('total_posts', 0) > 0:
+                        # 从metrics中提取posts数据（如果有的话）
+                        # 注意：HackerNewsParquetAnalyzer可能不返回posts，只返回metrics
+                        # 所以我们需要从metrics中构建posts列表
+                        posts = []  # Hacker News parquet数据通常不包含完整posts
+                        # 如果metrics中有posts数据，使用它
+                        if 'posts' in metrics:
+                            posts = metrics['posts']
+                        elif 'sample_posts' in metrics:
+                            posts = metrics['sample_posts']
+            else:
+                # Reddit和YouTube使用实时API
+                with st.spinner(f"Fetching latest {platform} data for '{keyword}'..."):
+                    if platform == "reddit":
+                        posts = collector.search_keyword(keyword, days_back=365*5, exact_match=True, use_global=True)
+                    else:
+                        posts = collector.search_keyword(keyword, days_back=365*5, exact_match=True)
+        except Exception as e:
+            st.error(f"Error collecting {platform} data: {e}")
+            posts = []
+        
+        # 如果Hacker News返回的是metrics而不是posts，需要特殊处理
+        if platform == "hackernews" and posts == []:
+            # Hacker News parquet分析器返回metrics，需要重新获取
+            try:
+                collector = collectors[platform]
+                with st.spinner(f"Fetching latest {platform} data for '{keyword}'..."):
+                    metrics = collector.calculate_metrics(keyword, exact_match=True)
+                    if metrics and metrics.get('total_posts', 0) > 0:
+                        # 返回metrics格式的数据
+                        return {
+                            "platform": platform,
+                            "keyword": keyword,
+                            "total_posts": metrics.get('total_posts', 0),
+                            "total_interactions": metrics.get('total_interactions', 0),
+                            "unique_authors": metrics.get('unique_authors', 0),
+                            "top_contributors": metrics.get('top_contributors', []),
+                            "top_posts": metrics.get('top_posts', []),
+                            "monthly_mentions": metrics.get('monthly_mentions', {})
+                        }
+            except Exception as e:
+                st.error(f"Error fetching {platform} data: {e}")
         
         if not posts:
             return {
@@ -359,10 +421,10 @@ class SimpleHistoricalAnalyzer:
         top_posts = sorted(posts, key=lambda x: self._get_interaction_count(x), reverse=True)[:10]
         top_posts = [
             {
-                "title": post.get('title', 'No title'),
+                "title": self._safe_get(post, 'title', 'No title'),
                 "interactions": self._get_interaction_count(post),
                 "author": self._get_author(post),
-                "created_at": post.get('created_at', ''),
+                "created_at": self._safe_get(post, 'created_at', '') or self._safe_get(post, 'timestamp', ''),
                 "url": self._get_post_url(platform, post),
                 "platform": platform
             }
@@ -383,42 +445,56 @@ class SimpleHistoricalAnalyzer:
             "monthly_mentions": monthly_mentions
         }
     
-    def _get_interaction_count(self, post: Dict[str, Any]) -> int:
-        """获取帖子的互动数"""
-        platform = post.get('platform', '')
+    def _safe_get(self, post: Any, key: str, default: Any = None) -> Any:
+        """安全地获取post的属性，支持字典和对象"""
+        if isinstance(post, dict):
+            return post.get(key, default)
+        else:
+            # 对象属性访问
+            return getattr(post, key, default)
+    
+    def _get_interaction_count(self, post: Any) -> int:
+        """获取帖子的互动数 - 支持字典和对象"""
+        platform = self._safe_get(post, 'platform', '')
         
         if platform == 'reddit':
-            return post.get('score', 0) + post.get('num_comments', 0)
+            score = self._safe_get(post, 'score', 0) or 0
+            num_comments = self._safe_get(post, 'num_comments', 0) or 0
+            return score + num_comments
         elif platform == 'youtube':
             # YouTube互动数计算：观看数/100 + 点赞数 + 评论数
             # 这样既考虑了观看数，又不会让观看数完全主导排名
-            view_count = (post.get('view_count', 0) or 0)
-            like_count = (post.get('like_count', 0) or 0)
-            comment_count = (post.get('comment_count', 0) or 0)
+            view_count = self._safe_get(post, 'view_count', 0) or 0
+            like_count = self._safe_get(post, 'like_count', 0) or 0
+            comment_count = self._safe_get(post, 'comment_count', 0) or 0
             return (view_count // 100) + like_count + comment_count
         elif platform == 'hackernews':
-            return post.get('score', 0) + post.get('descendants', 0)
+            score = self._safe_get(post, 'score', 0) or 0
+            descendants = self._safe_get(post, 'descendants', 0) or 0
+            return score + descendants
         elif platform == 'discord':
             # Discord互动数计算：如果有reactions数据就使用，否则默认为1（表示有内容）
-            reactions = post.get('reactions', 0)
+            reactions = self._safe_get(post, 'reactions', 0)
             if reactions == 0 or reactions == "No reactions":
                 return 1  # 至少表示有内容被发布
             return int(reactions) if isinstance(reactions, (int, str)) and str(reactions).isdigit() else 1
         else:
             return 0
     
-    def _get_author(self, post: Dict[str, Any]) -> Optional[str]:
-        """获取帖子作者"""
-        platform = post.get('platform', '')
+    def _get_author(self, post: Any) -> Optional[str]:
+        """获取帖子作者 - 支持字典和对象"""
+        platform = self._safe_get(post, 'platform', '')
         
         if platform == 'reddit':
-            return post.get('author', '')
+            return self._safe_get(post, 'author', '')
         elif platform == 'youtube':
-            return post.get('author', '') or post.get('channel_title', '')
+            author = self._safe_get(post, 'author', '')
+            channel_title = self._safe_get(post, 'channel_title', '')
+            return author or channel_title
         elif platform == 'hackernews':
-            return post.get('by', '')
+            return self._safe_get(post, 'by', '')
         elif platform == 'discord':
-            return post.get('author', '')
+            return self._safe_get(post, 'author', '')
         else:
             return None
     
@@ -435,26 +511,40 @@ class SimpleHistoricalAnalyzer:
         else:
             return ""
     
-    def _get_post_url(self, platform: str, post: Dict[str, Any]) -> str:
-        """获取帖子链接"""
-        # 优先使用缓存中已存储的URL
-        if post.get('url'):
-            return post.get('url')
+    def _get_post_url(self, platform: str, post: Any) -> str:
+        """获取帖子链接 - 支持字典和对象"""
+        # 优先使用已存储的URL
+        url = self._safe_get(post, 'url', '')
+        if url:
+            return url
         
         # 如果没有URL，则构建URL
         if platform == 'reddit':
-            return f"https://reddit.com{post.get('permalink', '')}"
+            permalink = self._safe_get(post, 'permalink', '')
+            if permalink:
+                return f"https://reddit.com{permalink}"
+            # 如果没有permalink，尝试从url获取
+            url = self._safe_get(post, 'url', '')
+            return url if url else ""
         elif platform == 'youtube':
-            return f"https://youtube.com/watch?v={post.get('video_id', '')}"
+            video_id = self._safe_get(post, 'video_id', '')
+            if video_id:
+                return f"https://youtube.com/watch?v={video_id}"
+            # 如果没有video_id，尝试从url获取
+            url = self._safe_get(post, 'url', '')
+            return url if url else ""
         elif platform == 'hackernews':
-            return f"https://news.ycombinator.com/item?id={post.get('id', '')}"
+            post_id = self._safe_get(post, 'id', '')
+            if post_id:
+                return f"https://news.ycombinator.com/item?id={post_id}"
+            return ""
         elif platform == 'discord':
-            return post.get('jump_url', '')
+            return self._safe_get(post, 'jump_url', '')
         else:
             return ""
     
-    def _calculate_monthly_mentions(self, posts: List[Dict[str, Any]]) -> Dict[str, int]:
-        """计算每月提及数"""
+    def _calculate_monthly_mentions(self, posts: List[Any]) -> Dict[str, int]:
+        """计算每月提及数 - 支持字典和对象"""
         monthly_counts = defaultdict(int)
         
         for post in posts:
@@ -463,26 +553,33 @@ class SimpleHistoricalAnalyzer:
             date_obj = None
             
             for field in timestamp_fields:
-                timestamp = post.get(field, '')
+                timestamp = self._safe_get(post, field, '')
                 if timestamp:
                     try:
+                        # 如果timestamp是datetime对象，直接使用
+                        if isinstance(timestamp, datetime):
+                            date_obj = timestamp
+                            break
+                        
+                        # 处理字符串格式的时间戳
+                        timestamp_str = str(timestamp)
                         # 处理不同的时间戳格式，按优先级排序
-                        if ' ' in timestamp and 'UTC' in timestamp:
+                        if ' ' in timestamp_str and 'UTC' in timestamp_str:
                             # 格式: 2025-10-04 09:02:33 UTC (最高优先级)
-                            date_obj = datetime.strptime(timestamp, '%Y-%m-%d %H:%M:%S UTC')
-                        elif 'T' in timestamp:
+                            date_obj = datetime.strptime(timestamp_str, '%Y-%m-%d %H:%M:%S UTC')
+                        elif 'T' in timestamp_str:
                             # ISO格式: 2022-10-18T17:00:10+00:00
-                            date_obj = datetime.fromisoformat(timestamp.replace('Z', '+00:00'))
-                        elif ' ' in timestamp and '+' in timestamp:
+                            date_obj = datetime.fromisoformat(timestamp_str.replace('Z', '+00:00'))
+                        elif ' ' in timestamp_str and '+' in timestamp_str:
                             # 格式: 2022-10-18 17:00:10+00:00
-                            date_obj = datetime.fromisoformat(timestamp)
-                        elif ' ' in timestamp:
+                            date_obj = datetime.fromisoformat(timestamp_str)
+                        elif ' ' in timestamp_str:
                             # 格式: 2022-10-18 17:00:10
-                            date_obj = datetime.strptime(timestamp, '%Y-%m-%d %H:%M:%S')
-                        elif timestamp.isdigit() and len(timestamp) > 10:
+                            date_obj = datetime.strptime(timestamp_str, '%Y-%m-%d %H:%M:%S')
+                        elif timestamp_str.isdigit() and len(timestamp_str) > 10:
                             # Discord snowflake ID格式: 长数字字符串
                             # Discord snowflake ID包含时间信息，需要转换
-                            snowflake_id = int(timestamp)
+                            snowflake_id = int(timestamp_str)
                             # Discord snowflake ID的时间戳是毫秒，需要除以1000
                             # 并且需要加上Discord的epoch时间 (2015-01-01)
                             discord_epoch = 1420070400000  # 2015-01-01 00:00:00 UTC in milliseconds
@@ -490,7 +587,7 @@ class SimpleHistoricalAnalyzer:
                             date_obj = datetime.fromtimestamp(timestamp_ms / 1000)
                         else:
                             # 尝试其他格式
-                            date_obj = datetime.fromisoformat(timestamp)
+                            date_obj = datetime.fromisoformat(timestamp_str)
                         break
                     except Exception as e:
                         print(f"Error parsing timestamp '{timestamp}': {e}")
@@ -576,9 +673,12 @@ def display_top_posts(posts: List[Dict[str, Any]], platform: str):
                 if post.get('url'):
                     st.markdown(f"[View Post]({post['url']})")
 
-def load_cached_chart(platform: str, keyword: str) -> Dict[str, Any]:
-    """加载缓存的图表数据"""
-    # 尝试两种文件名格式
+def load_cached_chart(platform: str, keyword: str, use_cache: bool = False) -> Dict[str, Any]:
+    """加载缓存的图表数据 - 默认不使用缓存"""
+    if not use_cache:
+        return None  # 不使用缓存，每次都重新生成图表
+    
+    # 只有在明确要求时才使用缓存
     chart_files = [
         f"data/cache/charts/{platform}_{keyword}.json",
         f"data/cache/charts/{platform}_{keyword}_trend.json"
@@ -632,10 +732,10 @@ def display_trend_analysis(metrics: Dict[str, Any], platform: str, keyword: str)
         
         st.markdown("**Trend Chart**")
     
-    # 尝试加载缓存的图表
-    cached_chart = load_cached_chart(platform, keyword)
+    # 不使用缓存图表，每次都重新生成
+    cached_chart = None  # 禁用缓存，每次都重新生成图表
     
-    if cached_chart:
+    if False:  # 禁用缓存图表
         # 尝试从缓存的HTML中提取Plotly数据并重新创建图表
         try:
             # 从HTML中提取数据并重新创建Plotly图表
@@ -777,26 +877,13 @@ def main():
         st.sidebar.markdown("---")
         st.sidebar.markdown("**Data Status**")
         
-        # 检查每个关键词的数据状态
-        keywords_to_collect = []
-        for keyword in selected_keywords:
-            # 检查是否已有缓存数据
-            has_cached_data = any(
-                analyzer.load_platform_data(platform, keyword).get("posts") or 
-                analyzer.load_platform_data(platform, keyword).get("metrics")
-                for platform in ["hackernews", "reddit", "youtube"]
-            )
-            
-            if has_cached_data:
-                st.sidebar.success(f"✅ '{keyword}' - cached")
-            else:
-                st.sidebar.warning(f"⚠️ '{keyword}' - needs collection")
-                keywords_to_collect.append(keyword)
+        # 由于不使用缓存，所有关键词都需要实时收集
+        keywords_to_collect = selected_keywords.copy()
         
-        # 如果有需要收集的关键词，显示收集按钮
+        # 显示收集按钮
         if keywords_to_collect:
-            st.sidebar.info(f"Need to collect data for: {', '.join(keywords_to_collect)}")
-            if st.sidebar.button("🚀 Collect Missing Data", type="primary"):
+            st.sidebar.info(f"🔄 Real-time mode: Data will be fetched fresh for: {', '.join(keywords_to_collect)}")
+            if st.sidebar.button("🚀 Collect Fresh Data", type="primary"):
                 collect_data = True
     
     # 平台选择
@@ -865,12 +952,12 @@ def display_single_keyword_analysis(analyzer, keywords, platforms):
         if not selected_keyword:
             return
     
-    # 显示加载状态
-    with st.spinner(f"Analyzing {selected_keyword}..."):
-        # 分析关键词
+    # 显示加载状态 - 每次都重新获取最新数据
+    with st.spinner(f"Fetching latest data for '{selected_keyword}'..."):
+        # 分析关键词 - 不使用缓存，每次都重新收集
         results = {}
         for platform in platforms:
-            results[platform] = analyzer.calculate_platform_metrics(platform, selected_keyword)
+            results[platform] = analyzer.calculate_platform_metrics(platform, selected_keyword, use_cache=False)
     
     # 显示总体统计
     st.subheader(f"Overall Statistics for '{selected_keyword}'")
@@ -921,14 +1008,14 @@ def display_cross_platform_comparison(analyzer, keywords, platforms):
     """显示跨平台对比分析"""
     st.header("Cross-Platform Comparison")
     
-    # 显示加载状态
-    with st.spinner("Analyzing keywords..."):
-        # 收集所有关键词的数据
+    # 显示加载状态 - 每次都重新获取最新数据
+    with st.spinner("Fetching latest data for all keywords..."):
+        # 收集所有关键词的数据 - 不使用缓存，每次都重新收集
         all_results = {}
         for keyword in keywords:
             all_results[keyword] = {}
             for platform in platforms:
-                all_results[keyword][platform] = analyzer.calculate_platform_metrics(platform, keyword)
+                all_results[keyword][platform] = analyzer.calculate_platform_metrics(platform, keyword, use_cache=False)
     
     # 创建对比数据
     comparison_data = []
